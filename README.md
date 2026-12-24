@@ -59,7 +59,7 @@ It never changes `FILE`, and never overwrites a file. A wrong command line exits
 Scab does not ask SQLite to open the file. It reads the pages itself and trusts nothing in them.
 
 1. **It walks each table's pages.** A bad page or row is counted and skipped, and the rest is kept. If the file header is gone, it tries each page size and uses the one that makes the most rows readable.
-2. **It looks for rows that no table owns.** If only one table has missing pages, those rows are from that table, so they go back there. If not, they go to a table named `lost_and_found`, as in `.recover`.
+2. **It looks for rows that no table owns.** If only one table has missing pages and the list of free pages is good, those rows are from that table, so they go back there. If not, they go to a table named `lost_and_found`, as in `.recover`.
 3. **It builds a new database** with the tables and rows, and then the indexes, views and triggers. So a damaged index is always made again.
 
 It also reads the committed changes in the `-wal` file.
@@ -77,9 +77,9 @@ Rows that are back in their own table, exactly as before, in 1,203 databases wit
 
 | Damage | Rows | scab | `.recover` (SQLite 3.55.0) |
 |---|--:|--:|--:|
-| One page lost | 94,574 | 89,705 | 86,648 |
-| Up to four pages lost | 48,702 | 41,208 | 39,314 |
-| End of the file lost | 36,159 | 18,671 | 18,456 |
+| One page lost | 94,574 | 89,696 | 86,639 |
+| Up to four pages lost | 48,702 | 41,223 | 39,329 |
+| End of the file lost | 36,159 | 18,670 | 18,455 |
 | File header lost | 48,365 | 48,365 | 35,539 |
 
 This is my own test with my own damage, so do not read too much into it. `.recover` puts more rows in `lost_and_found`, and those are not counted here. It is also faster: a file of 159 MB took it 10 seconds, and `scab fix` 15. To run it yourself: `python3 fuzz/fuzz.py ./scab 2000 1 /path/to/sqlite3`.

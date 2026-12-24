@@ -125,7 +125,8 @@ priv fn scan(move d: Image, move notes: Vec<str>) -> Scan {
             }
         }
     }
-    if !mark_free(d, mut seen) { problems.push("the list of free pages is damaged") }
+    let free_ok = mark_free(d, mut seen)
+    if !free_ok { problems.push("the list of free pages is damaged") }
 
     let orphans: Vec<u64> = []
     let orphan_rows: u64 = 0
@@ -142,6 +143,7 @@ priv fn scan(move d: Image, move notes: Vec<str>) -> Scan {
     if !orphans.is_empty() { problems.push("${plural(orphan_rows, "row")} on ${plural(orphans.len(), "page")} that no table owns") }
 
     // If all tables are complete except one, the rows without a table are from that one.
+    // Without a good free list, they can also be deleted rows, which must not come back.
     let owner: Option<u64> = .None
     let broken: u64 = 0
     for i in 0..objects.len() {
@@ -149,6 +151,6 @@ priv fn scan(move d: Image, move notes: Vec<str>) -> Scan {
         broken += 1
         if !without_rowid(objects[i].sql) { owner = .Some(i) }
     }
-    if broken != 1 || !whole || orphans.is_empty() { owner = .None }
+    if broken != 1 || !whole || !free_ok || orphans.is_empty() { owner = .None }
     Scan { image: move d, problems: move problems, objects: move objects, orphans: move orphans, orphan_rows, owner }
 }

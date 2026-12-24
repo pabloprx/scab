@@ -18,8 +18,9 @@ fn on_db(path: str, sql: str, ask: str) -> str needs { std.sys.Fs } fails { bsql
 
 /// A table with 900 rows, on more than one page.
 fn rows() -> str {
-    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"
+    let sql = "BEGIN; CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"
     for i in 1..901 { sql.push("; INSERT INTO t(v) VALUES('value $i')") }
+    sql.push("; COMMIT")
     sql
 }
 
@@ -38,6 +39,27 @@ test "a trigger on an internal table goes, and the rows stay" {
         assert scab.run(["check", "$copy"]) == 0
         assert on_db(copy, "INSERT INTO t(v) VALUES('next')", "SELECT max(id) FROM t")? == "901"
         assert on_db(copy, "BEGIN; COMMIT", "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'")? == "0"
+    }
+}
+
+test "deleted rows do not come back when the list of free pages is damaged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("scab")?
+        defer std.r#test.TempDir.close(move t)?
+        let file = std.path.join(t.path(), "a.db")
+        let copy = std.path.join(t.path(), "b.db")
+        let root = on_db(file, "${rows()}; DELETE FROM t WHERE id <= 600", "SELECT rootpage FROM sqlite_schema WHERE name = 't'")?
+        let bytes = std.sys.Fs.read(file)?
+        // Bytes 32 to 39 of the header are the first free page and the number of free pages.
+        assert bytes[39] > 0
+        for i in 32..40 { bytes[i] = 0 }
+        bytes[39] = 1
+        let at = (std.num.parse_u64(root)? - 1) * 4096
+        for i in at..at + 4096 { bytes[i] = 0 }
+        std.sys.Fs.write(file, bytes)?
+        assert scab.run(["fix", "$file", "$copy"]) == 1
+        assert heard("went to lost_and_found")?
+        assert on_db(copy, "BEGIN; COMMIT", "SELECT count(*) FROM t")? == "0"
     }
 }
 

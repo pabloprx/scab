@@ -71,7 +71,7 @@ It also reads the committed changes in the `-wal` file.
 - **Not damaged:** the copy must have exactly the same schema and rows.
 - **Damaged:** SQLite's `integrity_check` must accept the copy, and a row that was not in the original is a failure. There is one exception, in [Limits](#limits).
 
-CI runs 2,000 cases on Linux and macOS for each push.
+CI runs 2,000 cases on Linux for each push. On macOS (Apple silicon) I ran the tests and 4,000 cases by hand, on 2026-12-24.
 
 Rows that are back in their own table, exactly as before, in 1,203 databases with lost data:
 

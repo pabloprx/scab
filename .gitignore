@@ -1,0 +1,5 @@
+.blood/
+*.db
+*.db-wal
+/scab
+__pycache__/

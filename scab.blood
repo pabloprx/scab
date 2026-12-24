@@ -1,0 +1,289 @@
+/// The command line: `check`, `fix` and `sql`.
+namespace scab;
+
+@derive(cli.Command)
+priv enum Action {
+    @cli.Command(help: "Show what is wrong. The file does not change")
+    Check { @cli.Command(positional: true, help: "SQLite database file") file: str },
+    @cli.Command(help: "Write a repaired copy. The file does not change")
+    Fix {
+        @cli.Command(positional: true, help: "SQLite database file") file: str,
+        @cli.Command(positional: true, help: "New file for the copy. It must not exist") copy: str,
+    },
+    @cli.Command(help: "Print the repaired database as SQL, for sqlite3")
+    Sql { @cli.Command(positional: true, help: "SQLite database file") file: str },
+}
+
+@derive(cli.Command)
+@cli.Command(name: "scab")
+priv struct Args { priv action: Action }
+
+priv struct Stop { priv message: str }
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+priv fn read_scan(file: str) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let main = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(file, mut main)?
+    let wal = std.bytes.Bytes.new()
+    if std.sys.Fs.exists("$file-wal")? { std.sys.Fs.read_into("$file-wal", mut wal)? }
+    let notes: Vec<str> = []
+    // SQLite uses this file to undo a transaction that did not finish. Without that, rows can be wrong.
+    if std.sys.Fs.exists("$file-journal")? && std.sys.Fs.stat("$file-journal")?.len > 0 {
+        notes.push("$file-journal has an unfinished transaction, and scab does not undo it. Open the file with sqlite3 first, if that works")
+    }
+    let d = try { open_image(move main, wal.view_of(), mut notes)? } catch {
+        NotSqlite { why } => { fail Stop { message: "$file is not a SQLite database that scab can read: $why" } },
+    }
+    scan(move d, move notes)
+}
+
+/// A column of a restored table that has a stored value.
+priv struct Column { priv name: str, priv key: i64, priv integer: bool }
+
+/// What the repair did: rows in their tables, SQL that the engine refused, and rows with no table.
+priv struct Tally { priv rows: u64, priv refused: Vec<str>, priv homeless: Vec<Row> }
+
+/// Runs `sql`, and prints it if `print`. Returns false if the engine refuses it. A full disk is a failure.
+priv fn put(mut db: bsqlite.Database, sql: str, print: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    if print { say("$sql;")? }
+    try {
+        let _ = bsqlite.Database.exec(mut db, sql)?
+        true
+    } catch {
+        bsqlite.Error.Io => { fail bsqlite.Error.Io },
+        bsqlite.Error.Full => { fail bsqlite.Error.Full },
+        _ => false,
+    }
+}
+
+/// The stored columns of `table` in the order of its records.
+priv fn columns(mut db: bsqlite.Database, table: str, keys_first: bool) -> Vec<Column> needs { std.sys.Fs } {
+    let all: Vec<Column> = []
+    let set = try { bsqlite.Database.query(mut db, "PRAGMA table_xinfo(${quoted(table, "\"")})")? } catch { _ => { return all }, }
+    for i in 0..set.len() {
+        // 2 is a virtual generated column. 3 is a stored one: it has a value, but INSERT cannot set it.
+        let hidden = cell_int(set, i, 6)
+        if hidden == 2 { continue }
+        let name = if hidden == 3 { "" } else { cell_text(set, i, 1) }
+        all.push(Column { name, key: cell_int(set, i, 5), integer: lower(cell_text(set, i, 2)) == "integer" })
+    }
+    if !keys_first { return all }
+    let out: Vec<Column> = []
+    for k in 1..all.len() + 1 {
+        for c in all { if c.key == k.to_i64() { out.push(Column { name: c.name.clone(), key: c.key, integer: c.integer }) } }
+    }
+    for c in all { if c.key == 0 { out.push(Column { name: c.name.clone(), key: 0, integer: c.integer }) } }
+    out
+}
+
+priv fn cell_int(set: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    if set.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn cell_text(set: bsqlite.RowSet, row: u64, column: u64) -> str {
+    if set.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// The INSERT for one record, or "" if the record has more values than the table has columns.
+priv fn insert(table: str, cols: [Column], r: Row, rowid: str) -> str {
+    let f = fields(r.data)
+    if f.len() > cols.len { return "" }
+    let names = std.bytes.Bytes.new()
+    let values = std.bytes.Bytes.new()
+    if rowid != "" {
+        names.push_str(rowid)
+        values.push_str("${r.id}")
+    }
+    // A record can be shorter than the table: ADD COLUMN does not change old rows. The default applies.
+    for i in 0..f.len() {
+        // An INTEGER PRIMARY KEY is the rowid, and its own value is NULL.
+        if cols[i].name == "" || (rowid != "" && cols[i].key == 1 && cols[i].integer && f[i].kind == 0) { continue }
+        if names.len() > 0 {
+            names.push_str(", ")
+            values.push_str(", ")
+        }
+        names.push_str(quoted(cols[i].name, "\""))
+        values.push_str(literal(r.data, f[i]))
+    }
+    "INSERT OR IGNORE INTO ${quoted(table, "\"")}(${std.bytes.Bytes.into_str_lossy(move names)}) VALUES(${std.bytes.Bytes.into_str_lossy(move values)})"
+}
+
+/// A name for the rowid that is not also a column.
+priv fn rowid_name(cols: [Column]) -> str {
+    for name in ["_rowid_", "rowid", "oid"] {
+        let free = true
+        for c in cols { if lower(c.name) == name { free = false } }
+        if free { return name.clone() }
+    }
+    ""
+}
+
+priv fn restore_rows(mut db: bsqlite.Database, s: Scan, o: Object, more: [u64], print: bool, mut t: Tally) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let flat = without_rowid(o.sql)
+    let cols = columns(mut db, o.name, flat)
+    let rowid = if flat || is_internal(o.name) { "" } else { rowid_name(cols) }
+    for part in 0..2 {
+        for n in (if part == 0 { o.tree.pages.view_of() } else { more }) {
+            let rows: Vec<Row> = []
+            let _ = read_rows(s.image, n, mut rows)
+            for r in rows {
+                let sql = insert(o.name, cols, r, rowid)
+                if sql != "" && put(mut db, sql, print)? && bsqlite.Database.changes(db) == 1 { t.rows += if is_internal(o.name) { 0 } else { 1 } } else { t.homeless.push(r.clone()) }
+            }
+        }
+    }
+}
+
+/// Builds the repaired database: tables, rows, and then indexes, views and triggers.
+priv fn restore(mut db: bsqlite.Database, s: Scan, print: bool) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let t = Tally { rows: 0, refused: [], homeless: [] }
+    let b = s.image.bytes.view_of()
+    let _ = put(mut db, "PRAGMA page_size = ${s.image.page}", print)?
+    let _ = put(mut db, "BEGIN", print)?
+    let _ = put(mut db, "PRAGMA user_version = ${std.bytes.load_u32_be(b, 60).to_i32()}", print)?
+    let _ = put(mut db, "PRAGMA application_id = ${std.bytes.load_u32_be(b, 68).to_i32()}", print)?
+    let given = false
+    let none: Vec<u64> = []
+    for i in 0..s.objects.len() {
+        let o: view Object = s.objects[i]
+        if o.kind != "table" || is_internal(o.name) { continue }
+        let virtual_table = lower(o.sql).starts_with("create virtual")
+        if virtual_table || !put(mut db, o.sql, print)? {
+            t.refused.push("table ${o.name}: ${o.sql}")
+            // The rows are still good, so keep them.
+            for n in o.tree.pages { let _ = read_rows(s.image, n, mut t.homeless) }
+            continue
+        }
+        let mine = s.owner is .Some(k) && k == i
+        if mine { given = true }
+        restore_rows(mut db, s, o, if mine { s.orphans.view_of() } else { none.view_of() }, print, mut t)?
+    }
+    if !given { for n in s.orphans { let _ = read_rows(s.image, n, mut t.homeless) } }
+    for o in s.objects {
+        // SQLite makes this table for AUTOINCREMENT. The other internal tables are statistics.
+        if o.name != "sqlite_sequence" || columns(mut db, o.name, false).is_empty() { continue }
+        let _ = put(mut db, "DELETE FROM sqlite_sequence", print)?
+        restore_rows(mut db, s, o, none, print, mut t)?
+    }
+    for kind in ["index", "view", "trigger"] {
+        for o in s.objects {
+            if o.kind != kind || o.sql == "" { continue }
+            if is_internal(o.table) { continue }
+            if !put(mut db, o.sql, print)? { t.refused.push("$kind ${o.name}: ${o.sql}") }
+        }
+    }
+    let left = keep_homeless(mut db, s, t.homeless, print)?
+    if left > 0 { t.refused.push("${plural(left, "row")} that lost_and_found did not accept") }
+    if !put(mut db, "COMMIT", print)? { fail bsqlite.Error.Io }
+    t
+}
+
+/// Puts rows with no table into `lost_and_found`, the name that SQLite's own `.recover` uses.
+/// Returns the number of rows that the engine refused.
+priv fn keep_homeless(mut db: bsqlite.Database, s: Scan, rows: [Row], print: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    if rows.len == 0 { return 0 }
+    let widest: u64 = 0
+    for r in rows { widest = std.num.max(widest, fields(r.data).len()) }
+    let cols = ""
+    for i in 0..widest { cols.push(", c$i") }
+    let name = "lost_and_found"
+    for o in s.objects { if lower(o.name) == name { name = "${name}_" } }
+    let _ = put(mut db, "CREATE TABLE $name(page, id$cols)", print)?
+    let left: u64 = 0
+    for r in rows {
+        let values = std.bytes.Bytes.new()
+        values.push_str("${r.page}, ${r.id}")
+        let f = fields(r.data)
+        for i in 0..widest {
+            values.push_str(", ")
+            values.push_str(if i < f.len() { literal(r.data, f[i]) } else { "NULL" })
+        }
+        if !put(mut db, "INSERT INTO $name VALUES(${std.bytes.Bytes.into_str_lossy(move values)})", print)? { left += 1 }
+    }
+    left
+}
+
+priv fn check(file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    let s = read_scan(file)?
+    for o in s.objects { if o.kind == "table" && !is_internal(o.name) && !lower(o.sql).starts_with("create virtual") { say("  ${o.name}: ${plural(o.rows, "row")}")? } }
+    if s.problems.is_empty() {
+        say("No damage found.")?
+        return 0
+    }
+    for p in s.problems { say("problem: $p")? }
+    1
+}
+
+priv fn fix(file: str, copy: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, bsqlite.Error } {
+    for path in ["$copy", "$copy-wal", "$copy-journal"] {
+        if std.sys.Fs.exists(path)? { fail Stop { message: "$path already exists. scab never overwrites a file" } }
+    }
+    let s = read_scan(file)?
+    let db = bsqlite.Database.open_rw(copy)?
+    let t = try { restore(mut db, s, false)? } catch {
+        e => {
+            bsqlite.Database.close(move db)
+            // Only files that this run made: the check above found none.
+            for path in ["$copy", "$copy-journal", "$copy-wal"] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+            fail e
+        },
+    }
+    bsqlite.Database.close(move db)
+    if !std.sys.Fs.exists(copy)? { fail Stop { message: "nothing in $file can be restored, so there is no copy" } }
+    let after = read_scan(copy)?
+    if !after.problems.is_empty() { fail Stop { message: "the copy is not correct, do not use it: ${after.problems[0]}" } }
+    let kept: u64 = 0
+    for o in after.objects { if o.kind == "table" && !is_internal(o.name) { kept += o.rows } }
+    if kept < t.rows { fail Stop { message: "the copy is not correct, do not use it: it has $kept of ${plural(t.rows, "row")}" } }
+    for p in s.problems { say("found: $p")? }
+    say("Wrote $copy with ${plural(t.rows, "row")}.")?
+    if s.owner is .Some(k) && !s.orphans.is_empty() { say("${plural(s.orphan_rows, "row")} had no table. Only ${s.objects[k].name} has missing pages, so they went there.")? }
+    if !t.homeless.is_empty() { say("${plural(t.homeless.len(), "row")} did not fit in a table and went to lost_and_found.")? }
+    let lost: u64 = 0
+    for o in s.objects { if o.kind == "table" { lost += o.lost } }
+    if lost > 0 { say("${plural(lost, "row")} could not be read and is not in the copy.")? }
+    for r in t.refused { say("not restored: $r")? }
+    if t.refused.is_empty() && t.homeless.is_empty() && lost == 0 { 0 } else { 1 }
+}
+
+priv fn dispatch(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Stop, bsqlite.Error } {
+    match args.action {
+        .Check { file } => check(file)?,
+        .Fix { file, copy } => fix(file, copy)?,
+        .Sql { file } => {
+            let s = read_scan(file)?
+            let db = bsqlite.Database.open_memory_rw()?
+            let t = try { restore(mut db, s, true)? } catch {
+                e => {
+                    bsqlite.Database.close(move db)
+                    fail e
+                },
+            }
+            bsqlite.Database.close(move db)
+            for r in t.refused { std.sys.Stdio.eprintln("Blood's engine does not accept this, so check it: $r") }
+            if t.refused.is_empty() { 0 } else { 1 }
+        },
+    }
+}
+
+/// Runs one command line. The exit status is 0 if all is good, 1 for damage or a failure, 2 for a wrong command line.
+pub fn run(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let args = try { cli.parse<Args>(argv)? } catch {
+        u => { return cli.report(move u) },
+    }
+    let message = try { return dispatch(args)? } catch {
+        Stop { message } => message,
+        std.sys.IoError { kind, path } => "$path: ${match kind {
+            .NotFound => "not found",
+            .Denied => "permission denied",
+            _ => "cannot be read or written",
+        }}",
+        bsqlite.Error.Full => "the disk is full, so there is no copy",
+        e => "the copy cannot be written ($e)",
+    }
+    std.sys.Stdio.eprintln("error: $message")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { run(std.os.args()) }

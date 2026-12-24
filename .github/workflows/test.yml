@@ -1,0 +1,37 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood build scab.main -o ./scab
+      - name: Quick start from the README
+        run: |
+          ! sqlite3 broken.db "SELECT * FROM wounds"
+          ! ./scab check broken.db
+          ./scab fix broken.db fixed.db
+          test "$(sqlite3 fixed.db 'SELECT count(*) FROM wounds')" = 3
+          ./scab sql broken.db | sqlite3 from_sql.db
+          test "$(sqlite3 from_sql.db 'SELECT count(*) FROM wounds')" = 3
+      - name: Damage and repair random databases
+        run: python3 fuzz/fuzz.py ./scab 2000

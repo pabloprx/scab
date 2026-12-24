@@ -1,0 +1,101 @@
+namespace scab.tests
+
+fn heard(text: str) -> bool needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let all = "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}"
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    all.contains(text)
+}
+
+/// Runs `sql` on the file and returns the first value of the last SELECT.
+fn on_db(path: str, sql: str, ask: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = bsqlite.Database.exec(mut db, sql)?
+    let set = bsqlite.Database.query(mut db, ask)?
+    if set.cell(0, 0) is .Some(v) { v.as_str() ?? "${v.as_i64() ?? 0}" } else { "" }
+}
+
+/// A table with 900 rows, on more than one page.
+fn rows() -> str {
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"
+    for i in 1..901 { sql.push("; INSERT INTO t(v) VALUES('value $i')") }
+    sql
+}
+
+test "a trigger on an internal table goes, and the rows stay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("scab")?
+        defer std.r#test.TempDir.close(move t)?
+        let file = std.path.join(t.path(), "a.db")
+        let copy = std.path.join(t.path(), "b.db")
+        // Blood 0.0.22 accepts this trigger. SQLite then cannot open the file. See anomalyco/blood#3305.
+        let _ = on_db(file, "${rows()}; CREATE TRIGGER g AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END", "SELECT 1")?
+        assert scab.run(["check", "$file"]) == 1
+        assert heard("trigger g is on the internal table sqlite_sequence")?
+        assert scab.run(["fix", "$file", "$copy"]) == 0
+        assert heard("with 900 rows")?
+        assert scab.run(["check", "$copy"]) == 0
+        assert on_db(copy, "INSERT INTO t(v) VALUES('next')", "SELECT max(id) FROM t")? == "901"
+        assert on_db(copy, "BEGIN; COMMIT", "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'")? == "0"
+    }
+}
+
+test "rows of a table that lost its root page go back to it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("scab")?
+        defer std.r#test.TempDir.close(move t)?
+        let file = std.path.join(t.path(), "a.db")
+        let copy = std.path.join(t.path(), "b.db")
+        let root = on_db(file, rows(), "SELECT rootpage FROM sqlite_schema WHERE name = 't'")?
+        let bytes = std.sys.Fs.read(file)?
+        let at = (std.num.parse_u64(root)? - 1) * 4096
+        for i in at..at + 4096 { bytes[i] = 0 }
+        std.sys.Fs.write(file, bytes)?
+        assert scab.run(["check", "$file"]) == 1
+        assert heard("that no table owns")?
+        assert scab.run(["fix", "$file", "$copy"]) == 0
+        assert heard("Only t has missing pages")?
+        assert on_db(copy, "BEGIN; COMMIT", "SELECT count(*) || max(v) FROM t")? == "900value 99"
+        // The file that was read did not change, and a second run does not overwrite the copy.
+        assert std.sys.Fs.read(file)? == bytes
+        assert scab.run(["fix", "$file", "$copy"]) == 1
+        assert heard("already exists")?
+    }
+}
+
+test "rows of a table that the engine refuses go to lost_and_found" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("scab")?
+        defer std.r#test.TempDir.close(move t)?
+        let file = std.path.join(t.path(), "a.db")
+        let copy = std.path.join(t.path(), "b.db")
+        let _ = on_db(file, "CREATE TABLE t(a UNIQUE, b   ); INSERT INTO t VALUES('kept', 1)", "SELECT 1")?
+        // Make the CREATE TABLE wrong, at the same length.
+        let bytes = std.sys.Fs.read(file)?
+        let at = std.bytes.find(bytes, 0, bytes.len(), "UNIQUE, b   ")
+        assert at < bytes.len()
+        bytes.copy_from_str(at, "CHECK(?), b ", 0, 12)
+        std.sys.Fs.write(file, bytes)?
+        assert scab.run(["fix", "$file", "$copy"]) == 1
+        assert heard("not restored: table t")?
+        assert on_db(copy, "BEGIN; COMMIT", "SELECT c0 FROM lost_and_found")? == "kept"
+    }
+}
+
+test "wrong files and wrong command lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("scab")?
+        defer std.r#test.TempDir.close(move t)?
+        let file = std.path.join(t.path(), "a.db")
+        assert scab.run(["check", "$file"]) == 1
+        assert heard("not found")?
+        let text: Vec<u8> = []
+        for i in 0..9000 { text.push('x') }
+        std.sys.Fs.write(file, text)?
+        assert scab.run(["check", "$file"]) == 1
+        assert heard("is not a SQLite database")?
+        assert scab.run(["explode"]) == 2
+        assert scab.run(["fix", "$file"]) == 2
+    }
+}

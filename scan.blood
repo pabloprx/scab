@@ -1,0 +1,154 @@
+/// Finds what is wrong in a file, and which rows are still readable.
+namespace scab;
+
+/// One row of `sqlite_schema`.
+priv struct Object {
+    priv kind: str,
+    priv name: str,
+    priv table: str,
+    priv sql: str,
+    priv tree: Tree,
+    /// Records that can be read, and records that cannot.
+    priv rows: u64,
+    priv lost: u64,
+}
+
+priv struct Scan {
+    priv image: Image,
+    priv problems: Vec<str>,
+    priv objects: Vec<Object>,
+    /// Table pages with rows that no tree owns.
+    priv orphans: Vec<u64>,
+    priv orphan_rows: u64,
+    /// The object that must own the orphans, if only one can.
+    priv owner: Option<u64>,
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn is_internal(name: str) -> bool { lower(name).starts_with("sqlite_") }
+
+/// Whether the options after the last `)` of a CREATE TABLE say WITHOUT ROWID.
+priv fn without_rowid(sql: str) -> bool {
+    let parts = lower(sql).split(")")
+    parts.len() > 1 && parts[parts.len() - 1].contains("without")
+}
+
+/// Counts the readable and lost records of a tree, and whether its rowids go up.
+priv fn count_rows(d: Image, pages: [u64], ordered: bool) -> (u64, u64, bool) {
+    let good: u64 = 0
+    let lost: u64 = 0
+    let sorted = true
+    let last: Option<i64> = .None
+    for n in pages {
+        let rows: Vec<Row> = []
+        lost += read_rows(d, n, mut rows)
+        good += rows.len()
+        if !ordered { continue }
+        for r in rows {
+            if last is .Some(k) && k >= r.id { sorted = false }
+            last = .Some(r.id)
+        }
+    }
+    (good, lost, sorted)
+}
+
+/// Marks the pages of the free list in `seen`. Returns false if the list is damaged.
+priv fn mark_free(d: Image, mut seen: Vec<bool>) -> bool {
+    let b = d.bytes.view_of()
+    let next = be32(b, 32)
+    let left = be32(b, 36)
+    let found: u64 = 0
+    while next != 0 {
+        if next > d.pages || seen[next] { return false }
+        seen[next] = true
+        found += 1
+        let at = (next - 1) * d.page
+        let count = be32(b, at + 4)
+        if count > d.usable / 4 - 2 { return false }
+        for i in 0..count {
+            let leaf = be32(b, at + 8 + 4 * i)
+            if leaf == 0 || leaf > d.pages || seen[leaf] { return false }
+            seen[leaf] = true
+            found += 1
+        }
+        next = be32(b, at)
+    }
+    found == left
+}
+
+priv fn scan(move d: Image, move notes: Vec<str>) -> Scan {
+    let problems = move notes
+    let seen: Vec<bool> = []
+    for i in 0..d.pages + 1 { seen.push(false) }
+    let schema = walk(d, 1, false, mut seen)
+    let rows: Vec<Row> = []
+    let lost: u64 = 0
+    for n in schema.pages { lost += read_rows(d, n, mut rows) }
+    let whole = schema.bad.is_empty() && lost == 0
+    if !whole { problems.push("the list of tables is damaged, so some tables can be missing") }
+
+    let objects: Vec<Object> = []
+    for r in rows {
+        let f = fields(r.data)
+        if f.len() < 5 { continue }
+        let kind = text_of(r.data, f[0])
+        let name = text_of(r.data, f[1])
+        let table = text_of(r.data, f[2])
+        let sql = text_of(r.data, f[4])
+        let root = int_of(r.data, f[3])
+        let o = Object { kind: kind.clone(), name: name.clone(), table: table.clone(), sql: sql.clone(), tree: Tree { pages: [], bad: [] }, rows: 0, lost: 0 }
+        if (kind == "table" || kind == "index") && root != 0 {
+            let index = kind == "index" || without_rowid(sql)
+            o.tree = walk(d, std.num.max(root, 0).to_u64(), index, mut seen)
+            let (good, bad, sorted) = count_rows(d, o.tree.pages, !index)
+            o.rows = good
+            o.lost = bad
+            if !o.tree.bad.is_empty() { problems.push("$kind $name: ${plural(o.tree.bad.len(), "page")} cannot be read") }
+            if bad > 0 { problems.push("$kind $name: ${plural(bad, "row")} cannot be read") }
+            if !sorted { problems.push("table $name: the rows are not in order") }
+        }
+        if is_internal(table) && (kind == "trigger" || kind == "index") && sql != "" {
+            let end = if kind == "trigger" { "SQLite refuses to open this file" } else { "SQLite does not permit this" }
+            problems.push("$kind $name is on the internal table $table: $end")
+        }
+        objects.push(move o)
+    }
+    for o in objects {
+        // A partial index has fewer entries than its table has rows.
+        if o.kind != "index" || !o.tree.bad.is_empty() || o.lost > 0 || lower(o.sql).contains("where") { continue }
+        for t in objects {
+            if t.kind == "table" && t.name == o.table && t.tree.bad.is_empty() && t.lost == 0 && t.rows != o.rows {
+                problems.push("index ${o.name} has ${o.rows} entries, but table ${t.name} has ${plural(t.rows, "row")}")
+            }
+        }
+    }
+    if !mark_free(d, mut seen) { problems.push("the list of free pages is damaged") }
+
+    let orphans: Vec<u64> = []
+    let orphan_rows: u64 = 0
+    let widest: u64 = 0
+    for n in 2..d.pages + 1 {
+        if seen[n] || page_kind(d, n) != LEAF_TABLE { continue }
+        let found: Vec<Row> = []
+        let _ = read_rows(d, n, mut found)
+        if found.is_empty() { continue }
+        orphans.push(n)
+        orphan_rows += found.len()
+        for r in found { widest = std.num.max(widest, fields(r.data).len()) }
+    }
+    if !orphans.is_empty() { problems.push("${plural(orphan_rows, "row")} on ${plural(orphans.len(), "page")} that no table owns") }
+
+    // If all tables are complete except one, the rows without a table are from that one.
+    let owner: Option<u64> = .None
+    let broken: u64 = 0
+    for i in 0..objects.len() {
+        if objects[i].kind != "table" || objects[i].tree.bad.is_empty() { continue }
+        broken += 1
+        if !without_rowid(objects[i].sql) { owner = .Some(i) }
+    }
+    if broken != 1 || !whole || orphans.is_empty() { owner = .None }
+    Scan { image: move d, problems: move problems, objects: move objects, orphans: move orphans, orphan_rows, owner }
+}

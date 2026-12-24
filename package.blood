@@ -1,0 +1,8 @@
+Package {
+    name: "scab"
+    entry: "scab.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
